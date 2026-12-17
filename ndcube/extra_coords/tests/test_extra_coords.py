@@ -91,13 +91,30 @@ def test_mapping_setter(wcs_1d_l, wave_lut):
 
     ec = ExtraCoords()
     ec.wcs = wcs_1d_l
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="number of pixel dimensions in the WCS"):
         ec.mapping = (1,)
 
     ec = ExtraCoords()
     ec.add("wave", (0,), wave_lut)
     with pytest.raises(AttributeError):
         ec.mapping = None
+
+
+def test_mapping_setter_with_cube(wcs_1d_l):
+    cube = NDCube(np.zeros((4, 6)), wcs=WCS(naxis=2))
+    cube.extra_coords.wcs = wcs_1d_l
+    cube.extra_coords.mapping = (1,)
+    assert cube.extra_coords.mapping == (1,)
+
+    cube = NDCube(np.zeros((4, 6)), wcs=WCS(naxis=2))
+    cube.extra_coords.mapping = (1,)
+    cube.extra_coords.wcs = wcs_1d_l
+    assert cube.extra_coords.mapping == (1,)
+
+    cube = NDCube(np.zeros((4, 6)), wcs=WCS(naxis=2))
+    cube.extra_coords.wcs = wcs_1d_l
+    with pytest.raises(ValueError, match="number of pixel dimensions in the cube"):
+        cube.extra_coords.mapping = (2,)
 
 
 def test_wcs_setter(wcs_1d_l, wave_lut):
@@ -546,9 +563,56 @@ def test_resample_wcs(wcs_1d_l):
     offset = [0]
     output = ec.resample(factor, offset)
 
-    assert isinstance(output.wcs.low_level_wcs, ResampledLowLevelWCS)
-    assert all(output.wcs.low_level_wcs._factor == np.asarray(factor))
-    assert all(output.wcs.low_level_wcs._offset == np.asarray(offset))
+    assert isinstance(output.wcs, ResampledLowLevelWCS)
+    assert all(output.wcs._factor == np.asarray(factor))
+    assert all(output.wcs._offset == np.asarray(offset))
+
+
+def test_resample_wcs_factor_pixel_order():
+    extra = WCS(naxis=2)
+    extra.wcs.ctype = ["WAVE", "FREQ"]
+    extra.wcs.cunit = ["m", "Hz"]
+    extra.wcs.cname = ["wave", "freq"]
+    ec = ExtraCoords()
+    ec.wcs = extra
+    ec.mapping = (0, 1)
+    output = ec.resample([2, 3])
+
+    assert isinstance(output.wcs, ResampledLowLevelWCS)
+    assert output.mapping == (0, 1)
+    # factor is array order; ResampledLowLevelWCS stores extra-WCS pixel order.
+    np.testing.assert_array_equal(output.wcs._factor, [3, 2])
+    np.testing.assert_array_equal(output.wcs._offset, [0, 0])
+
+
+def test_resample_wcs_mapped_axes_only():
+    cube = NDCube(np.zeros((4, 6)), wcs=WCS(naxis=2))
+    extra = WCS(naxis=1)
+    extra.wcs.ctype = ["WAVE"]
+    extra.wcs.cunit = ["m"]
+    extra.wcs.cname = ["wave"]
+    cube.extra_coords.wcs = extra
+    cube.extra_coords.mapping = (0,)
+    output = cube.extra_coords.resample((2, 3), ndcube=cube)
+
+    assert output.mapping == (0,)
+    # mapping (0,) is cube pixel 0 = array axis 1, whose factor is 3.
+    np.testing.assert_array_equal(output.wcs._factor, [3])
+    np.testing.assert_array_equal(output.wcs._offset, [0])
+
+
+def test_resample_wcs_mapped_last_cube_axis():
+    cube = NDCube(np.zeros((4, 6)), wcs=WCS(naxis=2))
+    extra = WCS(naxis=1)
+    extra.wcs.ctype = ["WAVE"]
+    extra.wcs.cunit = ["m"]
+    cube.extra_coords.wcs = extra
+    cube.extra_coords.mapping = (1,)
+    output = cube.extra_coords.resample((2, 3), ndcube=cube)
+
+    assert output.mapping == (1,)
+    # mapping (1,) is cube pixel 1 = array axis 0, whose factor is 2.
+    np.testing.assert_array_equal(output.wcs._factor, [2])
 
 
 def test_length1_extra_coord(wave_lut):

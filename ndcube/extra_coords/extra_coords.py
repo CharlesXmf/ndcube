@@ -11,7 +11,6 @@ from astropy.coordinates import SkyCoord
 from astropy.time import Time
 from astropy.wcs import WCS
 from astropy.wcs.wcsapi import BaseHighLevelWCS
-from astropy.wcs.wcsapi.high_level_wcs_wrapper import HighLevelWCSWrapper
 from astropy.wcs.wcsapi.wrappers.sliced_wcs import SlicedLowLevelWCS
 
 from ndcube.utils.misc import _deepcopy_without_parent, _simplify_basic_index
@@ -278,12 +277,7 @@ class ExtraCoords(ExtraCoordsABC):
                 "Can't set mapping manually when ExtraCoords is built from lookup tables."
             )
 
-        if self._wcs is not None:
-            if not max(mapping) <= self._wcs.pixel_n_dim - 1:
-                raise ValueError(
-                    "Values in the mapping can not be larger than the number of pixel dimensions in the WCS."
-                )
-
+        self._validate_mapping(mapping, self._wcs)
         self._mapping = mapping
 
     @property
@@ -314,12 +308,36 @@ class ExtraCoords(ExtraCoordsABC):
             )
 
         if self._mapping is not None:
-            if not max(self._mapping) <= wcs.pixel_n_dim - 1:
-                raise ValueError(
-                    "Values in the mapping can not be larger than the number of pixel dimensions in the WCS."
-                )
+            self._validate_mapping(self._mapping, wcs)
 
         self._wcs = wcs
+
+    def _validate_mapping(self, mapping, wcs):
+        """
+        Check that ``mapping`` is consistent with the extra WCS and, if present, the cube.
+
+        ``mapping`` holds cube pixel dimensions (one per extra-WCS pixel axis). When
+        ExtraCoords is not attached to a cube, fall back to checking against the extra
+        WCS's own pixel dimensionality, which is the historical no-cube behaviour.
+        """
+        if wcs is not None and len(mapping) != wcs.pixel_n_dim:
+            raise ValueError(
+                "The length of the mapping must equal the number of pixel dimensions in the extra WCS."
+            )
+        if self._ndcube is not None:
+            max_allowed = len(self._ndcube.shape) - 1
+            message = (
+                "Values in the mapping can not be larger than the number of pixel dimensions in the cube."
+            )
+        elif wcs is not None:
+            max_allowed = wcs.pixel_n_dim - 1
+            message = (
+                "Values in the mapping can not be larger than the number of pixel dimensions in the WCS."
+            )
+        else:
+            return
+        if mapping and max(mapping) > max_allowed:
+            raise ValueError(message)
 
     @property
     def is_empty(self):
@@ -380,21 +398,64 @@ class ExtraCoords(ExtraCoordsABC):
         return new_extra_coords
 
     def _getitem_wcs(self, item):
-        item = _simplify_basic_index(item, shape=[None] * self.wcs.pixel_n_dim)
+        n_extra = self.wcs.pixel_n_dim
+        if self._ndcube is not None and self.mapping:
+            cube_item = _simplify_basic_index(item, shape=self._ndcube.shape)
+            extra_item, new_mapping = self._cube_item_to_extra_wcs_item(cube_item)
+        else:
+            extra_item = _simplify_basic_index(item, shape=[None] * n_extra)
+            # ``item`` is extra-WCS array order; ``mapping`` is extra-WCS pixel order.
+            pixel_item = extra_item[::-1]
+            new_mapping = [
+                self.mapping[i] for i, subitem in enumerate(pixel_item)
+                if not isinstance(subitem, Integral)
+            ] if self.mapping else []
 
         # It's valid to slice down the EC such that there is nothing left,
         # which is not a valid way to slice the WCS
-        if len(item) == self.wcs.pixel_n_dim and all(isinstance(i, Integral) for i in item):
+        if len(extra_item) == n_extra and all(isinstance(i, Integral) for i in extra_item):
             return type(self)()
 
-        subwcs = self.wcs[item]
+        subwcs = self._slice_extra_wcs(extra_item)
 
-        new_mapping = [self.mapping[i] for i, subitem in enumerate(item) if not isinstance(subitem, Integral)]
-
-        new_ec = type(self)()
+        new_ec = type(self)(self._ndcube)
         new_ec.wcs = subwcs
-        new_ec.mapping = new_mapping
+        if new_mapping:
+            new_ec.mapping = tuple(new_mapping)
         return new_ec
+
+    def _cube_item_to_extra_wcs_item(self, cube_item):
+        """
+        Convert a cube array-order slice into an extra-WCS array-order slice.
+
+        Also returns the mapping onto the sliced cube's remaining pixel axes.
+        """
+        n_cube = len(cube_item)
+        n_extra = self.wcs.pixel_n_dim
+        extra_item = [None] * n_extra
+        for extra_pix, cube_pix in enumerate(self.mapping):
+            extra_item[n_extra - 1 - extra_pix] = cube_item[n_cube - 1 - cube_pix]
+        extra_item = tuple(extra_item)
+
+        dropped_cube_pix = {
+            n_cube - 1 - i for i, slc in enumerate(cube_item) if isinstance(slc, Integral)
+        }
+        new_mapping = []
+        for extra_pix, cube_pix in enumerate(self.mapping):
+            extra_arr = n_extra - 1 - extra_pix
+            if isinstance(extra_item[extra_arr], Integral):
+                continue
+            n_lower_dropped = sum(1 for dropped in dropped_cube_pix if dropped < cube_pix)
+            new_mapping.append(cube_pix - n_lower_dropped)
+        return extra_item, new_mapping
+
+    def _slice_extra_wcs(self, item):
+        wcs = self.wcs
+        llwcs = wcs.low_level_wcs if hasattr(wcs, "low_level_wcs") else wcs
+        try:
+            return llwcs[item]
+        except TypeError:
+            return SlicedLowLevelWCS(llwcs, item)
 
     def __getitem__(self, item):
         # docstring in ABC
@@ -447,6 +508,8 @@ class ExtraCoords(ExtraCoordsABC):
             to the zeroth element after resampling. If iterable, must have an entry
             for each dimension. If a scalar, the grid will be
             shifted by the same amount in all dimensions.
+            For WCS-based extra coords, it is instead the shift of the lower edge
+            of the zeroth pixel, as in `~ndcube.wcs.wrappers.ResampledLowLevelWCS`.
 
         ndcube: `~ndcube.NDCube`
             The NDCube instance with which the output ExtraCoords object is associated.
@@ -484,10 +547,15 @@ class ExtraCoords(ExtraCoordsABC):
             raise ValueError(
                 "offset must be scalar or an iterable with length equal to number of cube "
                 f"dimensions: len(offset) = {len(offset)}; No. cube dimensions = {ndim}.")
-        # If ExtraCoords object built on WCS, resample using WCS insfrastructure
+        # If ExtraCoords object built on WCS, resample using WCS infrastructure.
+        # ``factor``/``offset`` are in array order of the cube (or of the extra WCS if
+        # there is no cube). ResampledLowLevelWCS expects extra-WCS pixel order.
         if self._wcs is not None:
-            new_ec.wcs = HighLevelWCSWrapper(ResampledLowLevelWCS(self._wcs.low_level_wcs,
-                                                                  factor, offset))
+            wcs_factor, wcs_offset = self._resample_wcs_factor_offset(factor, offset)
+            llwcs = self._wcs.low_level_wcs if hasattr(self._wcs, "low_level_wcs") else self._wcs
+            new_ec.wcs = ResampledLowLevelWCS(llwcs, wcs_factor, wcs_offset)
+            if self.mapping:
+                new_ec.mapping = tuple(self.mapping)
             return new_ec
         # Else interpolate the lookup table coordinates.
         factor = np.asarray(factor)
@@ -504,6 +572,20 @@ class ExtraCoords(ExtraCoordsABC):
                 new_coord = coord.interpolate(*new_grids[np.asarray(array_axes)], **kwargs)
             new_ec.add(coord.names, array_axes, new_coord, physical_types=coord.physical_types)
         return new_ec
+
+    def _resample_wcs_factor_offset(self, factor, offset):
+        """
+        Convert cube (or extra-WCS) array-order factor/offset to extra-WCS pixel order.
+
+        When a mapping is present, only the mapped cube pixel axes are passed to
+        `~ndcube.wcs.wrappers.ResampledLowLevelWCS`.
+        """
+        factor_pix = np.asarray(factor)[::-1]
+        offset_pix = np.asarray(offset)[::-1]
+        if self.mapping:
+            mapped = list(self.mapping)
+            return factor_pix[mapped], offset_pix[mapped]
+        return factor_pix, offset_pix
 
     @property
     def cube_wcs(self):

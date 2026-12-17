@@ -1,0 +1,1 @@
+`~ndcube.NDCube.rebin` now correctly resamples WCS-backed extra coords: factor and offset are applied in extra-WCS pixel order, the extra-coords mapping is preserved, and the resampled extra WCS remains a low-level WCS so coordinates, slicing and `combined_wcs` work after rebinning.

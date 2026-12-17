@@ -9,10 +9,12 @@ import astropy.wcs
 from astropy.coordinates import SpectralCoord
 from astropy.nddata import StdDevUncertainty, UnknownUncertainty
 from astropy.time import Time
+from astropy.wcs import WCS
 
 from ndcube import ExtraCoords, NDCube
 from ndcube.tests import helpers
 from ndcube.utils.exceptions import NDCubeUserWarning
+from ndcube.wcs.wrappers import ResampledLowLevelWCS
 
 
 def test_reproject_interpolation(ndcube_4d_ln_l_t_lt, wcs_4d_lt_t_l_ln):
@@ -343,3 +345,67 @@ def test_rebin_specutils():
     spec = Spectrum(flux=y, spectral_axis=x, bin_specification='centers', mask=x > 2000*u.nm)
     output = spec.rebin((10,), operation=np.sum, operation_ignores_mask=False)
     assert output.shape == (400,)
+
+
+def _wcs_extra_coords_cube(shape=(4, 6), extra_naxis=2, mapping=(0, 1)):
+    cube = NDCube(np.zeros(shape), wcs=WCS(naxis=len(shape)))
+    extra = WCS(naxis=extra_naxis)
+    if extra_naxis == 2:
+        extra.wcs.ctype = ["WAVE", "FREQ"]
+        extra.wcs.cunit = ["m", "Hz"]
+        extra.wcs.cname = ["wave", "freq"]
+    else:
+        extra.wcs.ctype = ["WAVE"]
+        extra.wcs.cunit = ["m"]
+        extra.wcs.cname = ["wave"]
+    cube.extra_coords.wcs = extra
+    cube.extra_coords.mapping = mapping
+    return cube
+
+
+def test_rebin_wcs_extra_coords():
+    # Regression for https://github.com/sunpy/ndcube/issues/981
+    cube = _wcs_extra_coords_cube()
+    cube.axis_world_coords(wcs=cube.extra_coords)
+
+    rebinned = cube.rebin((2, 3))
+    cube_pix = rebinned.wcs.low_level_wcs.pixel_to_world_values(0, 0)
+    extra_pix = rebinned.extra_coords.wcs.pixel_to_world_values(0, 0)
+
+    assert np.allclose(extra_pix, cube_pix)
+    assert isinstance(rebinned.extra_coords.wcs, ResampledLowLevelWCS)
+    assert rebinned.extra_coords.mapping == (0, 1)
+    assert rebinned.combined_wcs.pixel_n_dim == 2
+    assert rebinned.extra_coords.keys() == ("wave", "freq")
+    coords = rebinned.axis_world_coords(wcs=rebinned.extra_coords)
+    assert len(coords) == 2
+    sliced = rebinned[0]
+    assert sliced.shape == (2,)
+    assert sliced.extra_coords.mapping == (0,)
+    sliced.axis_world_coords(wcs=sliced.extra_coords)
+
+
+@pytest.mark.parametrize(("mapping", "expected_factor"), [((0,), [3]), ((1,), [2])])
+def test_rebin_wcs_extra_coords_1d(mapping, expected_factor):
+    cube = _wcs_extra_coords_cube(extra_naxis=1, mapping=mapping)
+    rebinned = cube.rebin((2, 3))
+
+    assert isinstance(rebinned.extra_coords.wcs, ResampledLowLevelWCS)
+    np.testing.assert_array_equal(rebinned.extra_coords.wcs._factor, expected_factor)
+    assert rebinned.extra_coords.mapping == mapping
+    assert rebinned.extra_coords.keys() == ("wave",)
+    assert rebinned.combined_wcs.pixel_n_dim == 2
+    assert rebinned.combined_wcs.world_n_dim == 3
+    rebinned.axis_world_coords(wcs=rebinned.extra_coords)
+    # Dropping the array axis the extra coord is on should drop the extra coord.
+    drop_array_axis = len(cube.shape) - 1 - mapping[0]
+    item = [slice(None)] * len(cube.shape)
+    item[drop_array_axis] = 0
+    dropped = rebinned[tuple(item)]
+    assert dropped.extra_coords.is_empty
+    # Dropping the other array axis keeps the extra coord.
+    keep_item = [slice(None)] * len(cube.shape)
+    keep_item[1 - drop_array_axis] = 0
+    kept = rebinned[tuple(keep_item)]
+    assert kept.extra_coords.mapping == (0,)
+    kept.axis_world_coords(wcs=kept.extra_coords)
